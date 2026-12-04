@@ -12,11 +12,6 @@ use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::UI::Controls::{
-    TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0, TASKDIALOGCONFIG_1,
-    TDF_ALLOW_DIALOG_CANCELLATION, TDF_POSITION_RELATIVE_TO_WINDOW, TD_INFORMATION_ICON,
-    TD_WARNING_ICON, TaskDialogIndirect,
-};
 use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -108,58 +103,6 @@ pub fn open_image_file_dialog(owner: HWND) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-pub fn show_task_dialog(
-    owner: HWND,
-    title: &str,
-    main_instruction: &str,
-    content: &str,
-    buttons: &[(i32, &str)],
-    is_warning: bool,
-) -> i32 {
-    let title_w = to_wide(title);
-    let main_w = to_wide(main_instruction);
-    let content_w = to_wide(content);
-
-    let button_texts: Vec<Vec<u16>> = buttons.iter().map(|(_, label)| to_wide(label)).collect();
-    let td_buttons: Vec<TASKDIALOG_BUTTON> = buttons
-        .iter()
-        .zip(button_texts.iter())
-        .map(|((id, _), text)| TASKDIALOG_BUTTON {
-            nButtonID: *id,
-            pszButtonText: text.as_ptr(),
-        })
-        .collect();
-
-    let mut config: TASKDIALOGCONFIG = unsafe { std::mem::zeroed() };
-    config.cbSize = std::mem::size_of::<TASKDIALOGCONFIG>() as u32;
-    config.hwndParent = owner;
-    config.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
-    config.pszWindowTitle = title_w.as_ptr();
-    config.Anonymous1 = TASKDIALOGCONFIG_0 {
-        pszMainIcon: if is_warning {
-            TD_WARNING_ICON
-        } else {
-            TD_INFORMATION_ICON
-        },
-    };
-    config.pszMainInstruction = main_w.as_ptr();
-    config.pszContent = content_w.as_ptr();
-    config.cButtons = td_buttons.len() as u32;
-    config.pButtons = td_buttons.as_ptr();
-    config.Anonymous2 = TASKDIALOGCONFIG_1 {
-        pszFooterIcon: null(),
-    };
-
-    let mut pressed_button: i32 = 0;
-    unsafe {
-        let hr = TaskDialogIndirect(&config, &mut pressed_button, null_mut(), null_mut());
-        if hr != 0 {
-            return 0;
-        }
-    }
-    pressed_button
 }
 
 /// Generates a crisp 32x32 QR-code-inspired icon in memory (no external .ico file needed).

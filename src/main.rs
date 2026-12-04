@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod dialog;
 mod qr;
 mod tray;
 mod win_util;

@@ -5,14 +5,11 @@ use std::process::Command;
 use image::GrayImage;
 use windows_sys::Win32::Foundation::HWND;
 
+use crate::dialog::{DialogKind, DialogResult, show_modern_dialog};
 use crate::tray::show_balloon;
-use crate::win_util::{copy_to_clipboard, open_url, show_task_dialog};
+use crate::win_util::open_url;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-const BTN_PRIMARY: i32 = 100;
-const BTN_COPY: i32 = 101;
-const BTN_CLOSE: i32 = 102;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WifiConfig {
@@ -36,13 +33,13 @@ pub fn process_image_file(hwnd: HWND, path: &Path) {
             process_gray_image(hwnd, &gray);
         }
         Err(e) => {
-            show_task_dialog(
-                hwnd,
+            show_modern_dialog(
+                DialogKind::Warning,
                 "Leitor de QR Code",
                 "Não foi possível abrir a imagem",
                 &format!("Erro ao carregar o arquivo:\n{e}"),
-                &[(BTN_CLOSE, "Fechar")],
-                true,
+                None,
+                None,
             );
         }
     }
@@ -226,31 +223,17 @@ pub fn parse_wifi_qr(input: &str) -> Option<WifiConfig> {
 fn handle_qr_content(hwnd: HWND, content: QrContent) {
     match content {
         QrContent::Link { raw, url } => {
-            let btn = show_task_dialog(
-                hwnd,
-                "QR Code — Link",
+            let res = show_modern_dialog(
+                DialogKind::Link,
+                "Leitor de QR Code — Link",
                 "Link encontrado",
                 &raw,
-                &[
-                    (BTN_PRIMARY, "Abrir no navegador"),
-                    (BTN_COPY, "Copiar para área de transferência"),
-                    (BTN_CLOSE, "Fechar"),
-                ],
-                false,
+                Some(&raw),
+                Some("Abrir no navegador"),
             );
 
-            match btn {
-                BTN_PRIMARY => open_url(&url),
-                BTN_COPY => {
-                    if copy_to_clipboard(&raw).is_ok() {
-                        show_balloon(
-                            hwnd,
-                            "Link copiado",
-                            "O link foi copiado para a área de transferência.",
-                        );
-                    }
-                }
-                _ => {}
+            if res == DialogResult::PrimaryAction {
+                open_url(&url);
             }
         }
         QrContent::Wifi(wifi) => {
@@ -268,74 +251,48 @@ fn handle_qr_content(hwnd: HWND, content: QrContent) {
                 "Rede (SSID): {}\nSegurança: {}\nSenha: {}{}",
                 wifi.ssid, wifi.auth_type, pass_display, hidden_line
             );
+            let default_copy = if wifi.password.is_empty() {
+                wifi.ssid.clone()
+            } else {
+                wifi.password.clone()
+            };
 
-            let btn = show_task_dialog(
-                hwnd,
-                "QR Code — Wi-Fi",
+            let res = show_modern_dialog(
+                DialogKind::Wifi,
+                "Leitor de QR Code — Wi-Fi",
                 &format!("Rede Wi-Fi: {}", wifi.ssid),
                 &details,
-                &[
-                    (BTN_PRIMARY, "Adicionar rede Wi-Fi"),
-                    (BTN_COPY, "Copiar para área de transferência"),
-                    (BTN_CLOSE, "Fechar"),
-                ],
-                false,
+                Some(&default_copy),
+                Some("Adicionar rede Wi-Fi"),
             );
 
-            match btn {
-                BTN_PRIMARY => match add_wifi_profile(&wifi) {
+            if res == DialogResult::PrimaryAction {
+                match add_wifi_profile(&wifi) {
                     Ok(msg) => {
                         show_balloon(hwnd, "Rede Wi-Fi adicionada", &msg);
                     }
                     Err(err) => {
-                        show_task_dialog(
-                            hwnd,
-                            "QR Code — Wi-Fi",
+                        show_modern_dialog(
+                            DialogKind::Warning,
+                            "Leitor de QR Code — Wi-Fi",
                             "Não foi possível adicionar a rede Wi-Fi",
                             &err,
-                            &[(BTN_CLOSE, "Fechar")],
-                            true,
+                            None,
+                            None,
                         );
                     }
-                },
-                BTN_COPY => {
-                    let text_to_copy = if wifi.password.is_empty() {
-                        wifi.ssid.clone()
-                    } else {
-                        wifi.password.clone()
-                    };
-                    if copy_to_clipboard(&text_to_copy).is_ok() {
-                        let msg = if wifi.password.is_empty() {
-                            format!("Nome da rede \"{}\" copiado.", wifi.ssid)
-                        } else {
-                            format!("Senha da rede \"{}\" copiada para a área de transferência.", wifi.ssid)
-                        };
-                        show_balloon(hwnd, "Wi-Fi copiado", &msg);
-                    }
                 }
-                _ => {}
             }
         }
         QrContent::Text(text) => {
-            let btn = show_task_dialog(
-                hwnd,
-                "QR Code — Conteúdo",
+            show_modern_dialog(
+                DialogKind::Text,
+                "Leitor de QR Code — Conteúdo",
                 "Conteúdo lido do QR Code",
                 &text,
-                &[
-                    (BTN_COPY, "Copiar para área de transferência"),
-                    (BTN_CLOSE, "Fechar"),
-                ],
-                false,
+                Some(&text),
+                None,
             );
-
-            if btn == BTN_COPY && copy_to_clipboard(&text).is_ok() {
-                show_balloon(
-                    hwnd,
-                    "Conteúdo copiado",
-                    "O texto do QR Code foi copiado para a área de transferência.",
-                );
-            }
         }
     }
 }
