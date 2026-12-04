@@ -4,6 +4,7 @@ mod capture;
 mod dialog;
 mod qr;
 mod tray;
+mod updater;
 mod win_util;
 
 use std::ptr::null;
@@ -21,6 +22,9 @@ fn main() {
     unsafe {
         // Ensure crisp coordinates on scaled / multi-monitor setups
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // Clean up any leftover .old executable after a portable self-update
+        updater::cleanup_old_portable_binary();
 
         // Single-instance guard: if already running, trigger capture on the existing instance
         let mutex_name = to_wide("Local\\QrReaderTraySingleInstanceMutex");

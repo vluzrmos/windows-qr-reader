@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::Once;
+use std::sync::{Arc, Mutex, Once};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -25,21 +25,25 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON,
     IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG,
-    PM_NOREMOVE, PeekMessageW, RegisterClassExW, SW_SHOW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
-    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SW_SHOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage,
+    WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
+use crate::updater::{self, CURRENT_VERSION, CheckOutcome, UpdateInfo};
 use crate::win_util::{copy_to_clipboard, save_text_file_dialog, to_wide};
 
 static REGISTER_DIALOG_CLASS: Once = Once::new();
 const DIALOG_CLASS_NAME: &str = "QrReaderModernDialogClass";
 
 const TIMER_FEEDBACK_RESET: usize = 1;
+const TIMER_SPINNER: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DIALOG_CHECK_DONE: u32 = WM_APP + 20;
+const WM_DIALOG_APPLY_DONE: u32 = WM_APP + 21;
 const EC_LEFTMARGIN: usize = 1;
 const EC_RIGHTMARGIN: usize = 2;
 
@@ -64,6 +68,7 @@ const ICON_OPEN_LINK: &str = "\u{E8A7}"; // OpenInNewWindow
 const ICON_WIFI: &str = "\u{E701}"; // Wifi
 const ICON_COPY: &str = "\u{E8C8}"; // Copy
 const ICON_SAVE_AS: &str = "\u{E792}"; // SaveAs
+const ICON_DOWNLOAD: &str = "\u{E896}"; // Download
 const ICON_CLOSE: &str = "\u{E711}"; // Cancel
 const ICON_CHECK: &str = "\u{E73E}"; // CheckMark
 
@@ -73,6 +78,9 @@ pub enum DialogKind {
     Wifi,
     Text,
     Warning,
+    Update,
+    UpToDate,
+    About,
 }
 
 impl DialogKind {
@@ -82,25 +90,37 @@ impl DialogKind {
             DialogKind::Wifi => "WI-FI",
             DialogKind::Text => "TEXTO",
             DialogKind::Warning => "AVISO",
+            DialogKind::Update => "UPDATE",
+            DialogKind::UpToDate => "ATUAL",
+            DialogKind::About => "SOBRE",
         }
     }
 
     fn badge_color(self) -> u32 {
         match self {
-            DialogKind::Link => 0x00E9_A50E,    // #0EA5E9 sky
-            DialogKind::Wifi => 0x0081_B910,    // #10B981 emerald
-            DialogKind::Text => 0x00F7_55A8,    // #A855F7 purple
-            DialogKind::Warning => 0x000B_9EF5, // #F59E0B amber
+            DialogKind::Link => 0x00E9_A50E,     // #0EA5E9 sky
+            DialogKind::Wifi => 0x0081_B910,     // #10B981 emerald
+            DialogKind::Text => 0x00F7_55A8,     // #A855F7 purple
+            DialogKind::Warning => 0x000B_9EF5,  // #F59E0B amber
+            DialogKind::Update => 0x0016_73F9,   // #F97316 orange
+            DialogKind::UpToDate => 0x0081_B910, // #10B981 emerald
+            DialogKind::About => 0x00F8_BD38,    // #38BDF8 sky-400
         }
     }
 
     fn primary_icon(self) -> &'static str {
         match self {
-            DialogKind::Link => ICON_OPEN_LINK,
+            DialogKind::Link | DialogKind::About => ICON_OPEN_LINK,
             DialogKind::Wifi => ICON_WIFI,
+            DialogKind::Update => ICON_DOWNLOAD,
             _ => ICON_OPEN_LINK,
         }
     }
+}
+
+pub struct ManualUpdateOutcome {
+    pub found_update: Option<UpdateInfo>,
+    pub should_exit_for_update: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,18 +147,30 @@ struct UiButton {
 struct DialogState {
     kind: DialogKind,
     heading: String,
+    base_spinner_heading: String,
     subtitle: String,
     full_content: String,
     default_copy_text: String,
     edit_hwnd: HWND,
     card_rect: RECT,
     tooltip_y: i32,
+    btn_top: i32,
+    btn_bottom: i32,
+    btn_size: i32,
+    client_w: i32,
     buttons: Vec<UiButton>,
     hovered: Option<ButtonId>,
     pressed: Option<ButtonId>,
     tracking_mouse: bool,
     feedback_btn: Option<ButtonId>,
     feedback_text: Option<String>,
+    live_update_mode: bool,
+    spinner_active: bool,
+    spinner_tick: usize,
+    pending_check: Arc<Mutex<Option<CheckOutcome>>>,
+    pending_apply: Arc<Mutex<Option<Result<bool, String>>>>,
+    found_update: Option<UpdateInfo>,
+    should_exit_for_update: bool,
     result: DialogResult,
     done: bool,
     dpi: i32,
@@ -155,6 +187,83 @@ struct DialogState {
 impl DialogState {
     fn scale(&self, px: i32) -> i32 {
         (px * self.dpi + 48) / 96
+    }
+
+    fn set_edit_text(&mut self, text: &str) {
+        self.full_content = text.to_string();
+        if !self.edit_hwnd.is_null() {
+            let norm = normalize_crlf(text);
+            let wide = to_wide(&norm);
+            unsafe {
+                SetWindowTextW(self.edit_hwnd, wide.as_ptr());
+                SendMessageW(self.edit_hwnd, EM_SETSEL, 0, 0);
+            }
+        }
+    }
+
+    fn rebuild_buttons(&mut self, primary_label: Option<&str>, allow_copy_save: bool) {
+        let pad = self.scale(22);
+        let gap = self.scale(10);
+        let mut buttons = Vec::new();
+        let mut x_cursor = pad;
+
+        if let Some(label) = primary_label {
+            buttons.push(UiButton {
+                id: ButtonId::Primary,
+                icon: self.kind.primary_icon(),
+                tooltip: label.to_string(),
+                rect: RECT {
+                    left: x_cursor,
+                    top: self.btn_top,
+                    right: x_cursor + self.btn_size,
+                    bottom: self.btn_bottom,
+                },
+            });
+            x_cursor += self.btn_size + gap;
+        }
+
+        if allow_copy_save {
+            buttons.push(UiButton {
+                id: ButtonId::Copy,
+                icon: ICON_COPY,
+                tooltip: "Copiar para área de transferência".to_string(),
+                rect: RECT {
+                    left: x_cursor,
+                    top: self.btn_top,
+                    right: x_cursor + self.btn_size,
+                    bottom: self.btn_bottom,
+                },
+            });
+            x_cursor += self.btn_size + gap;
+
+            buttons.push(UiButton {
+                id: ButtonId::SaveAs,
+                icon: ICON_SAVE_AS,
+                tooltip: "Salvar como... (.txt ou outra extensão)".to_string(),
+                rect: RECT {
+                    left: x_cursor,
+                    top: self.btn_top,
+                    right: x_cursor + self.btn_size,
+                    bottom: self.btn_bottom,
+                },
+            });
+        }
+
+        buttons.push(UiButton {
+            id: ButtonId::Close,
+            icon: ICON_CLOSE,
+            tooltip: "Fechar (Esc)".to_string(),
+            rect: RECT {
+                left: self.client_w - pad - self.btn_size,
+                top: self.btn_top,
+                right: self.client_w - pad,
+                bottom: self.btn_bottom,
+            },
+        });
+
+        self.buttons = buttons;
+        self.hovered = None;
+        self.pressed = None;
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Option<ButtonId> {
@@ -179,6 +288,84 @@ pub fn show_modern_dialog(
     default_copy_text: Option<&str>,
     primary_button_label: Option<&str>,
 ) -> DialogResult {
+    let (res, _) = run_dialog(
+        kind,
+        window_title,
+        heading,
+        selectable_content,
+        default_copy_text,
+        primary_button_label,
+        false,
+        None,
+    );
+    res
+}
+
+/// Opens the modern dialog immediately in "checking..." state, runs the GitHub check
+/// in a background thread, updates the UI live with the result (up-to-date, update
+/// available, or error), and supports live download/install if the user accepts.
+pub fn show_manual_update_dialog(prefound: Option<UpdateInfo>) -> ManualUpdateOutcome {
+    let (kind, heading, body, primary) = if let Some(ref info) = prefound {
+        (
+            DialogKind::Update,
+            format!("Atualização v{} disponível", info.version),
+            format_update_available_body(info),
+            Some("Baixar e instalar atualização"),
+        )
+    } else {
+        (
+            DialogKind::Update,
+            "Verificando atualizações".to_string(),
+            format!(
+                "Versão atual: v{CURRENT_VERSION}\nBuild: {} ({})\nRepositório: https://github.com/vluzrmos/windows-qr-reader\n\nStatus: Conectando ao GitHub...",
+                env!("BUILD_GIT_HASH"),
+                env!("BUILD_TARGET"),
+            ),
+            None,
+        )
+    };
+
+    let (_, outcome) = run_dialog(
+        kind,
+        "Leitor de QR Code — Atualizações",
+        &heading,
+        &body,
+        Some("https://github.com/vluzrmos/windows-qr-reader"),
+        primary,
+        true,
+        prefound,
+    );
+    outcome
+}
+
+fn format_update_available_body(info: &UpdateInfo) -> String {
+    let mode_label = if updater::is_installed_mode() {
+        "Instalador automático"
+    } else {
+        "Executável portátil"
+    };
+    let notes = if info.release_notes.is_empty() {
+        "Sem notas adicionais nesta release.".to_string()
+    } else {
+        info.release_notes.clone()
+    };
+    format!(
+        "Versão atual: v{CURRENT_VERSION}\nNova versão: v{}\nModo: {mode_label}\nRelease: {}\n\nNovidades:\n{notes}",
+        info.version, info.html_url
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_dialog(
+    kind: DialogKind,
+    window_title: &str,
+    heading: &str,
+    selectable_content: &str,
+    default_copy_text: Option<&str>,
+    primary_button_label: Option<&str>,
+    live_update_mode: bool,
+    prefound_update: Option<UpdateInfo>,
+) -> (DialogResult, ManualUpdateOutcome) {
     unsafe {
         let hinstance = GetModuleHandleW(null());
         let class_name = to_wide(DIALOG_CLASS_NAME);
@@ -230,7 +417,13 @@ pub fn show_modern_dialog(
             if !app_icon.is_null() {
                 DestroyIcon(app_icon);
             }
-            return DialogResult::Closed;
+            return (
+                DialogResult::Closed,
+                ManualUpdateOutcome {
+                    found_update: prefound_update,
+                    should_exit_for_update: false,
+                },
+            );
         }
 
         // Apply Windows 11 modern dark titlebar, rounded corners & slate border
@@ -432,27 +625,53 @@ pub fn show_modern_dialog(
             },
         });
 
-        let subtitle = if default_copy_text.is_some() {
+        let subtitle = if live_update_mode && prefound_update.is_none() {
+            "Consultando GitHub Releases em segundo plano...".to_string()
+        } else if kind == DialogKind::Update {
+            "Clique no ícone de download abaixo para baixar e instalar".to_string()
+        } else if kind == DialogKind::About {
+            "Informações do aplicativo — selecione qualquer trecho ou copie abaixo".to_string()
+        } else if default_copy_text.is_some() {
             "Selecione parte do texto ou passe o mouse nos ícones abaixo".to_string()
         } else {
             "Detalhes do aviso".to_string()
         };
 
+        let pending_check: Arc<Mutex<Option<CheckOutcome>>> = Arc::new(Mutex::new(None));
+        let pending_apply: Arc<Mutex<Option<Result<bool, String>>>> = Arc::new(Mutex::new(None));
+        let start_spinner = live_update_mode && prefound_update.is_none();
+
         let mut state = Box::new(DialogState {
             kind,
-            heading: heading.to_string(),
+            heading: if start_spinner {
+                format!("{heading}...")
+            } else {
+                heading.to_string()
+            },
+            base_spinner_heading: heading.to_string(),
             subtitle,
             full_content: selectable_content.to_string(),
             default_copy_text: default_copy_text.unwrap_or(selectable_content).to_string(),
             edit_hwnd,
             card_rect,
             tooltip_y,
+            btn_top,
+            btn_bottom,
+            btn_size,
+            client_w: cw,
             buttons,
             hovered: None,
             pressed: None,
             tracking_mouse: false,
             feedback_btn: None,
             feedback_text: None,
+            live_update_mode,
+            spinner_active: start_spinner,
+            spinner_tick: 0,
+            pending_check: Arc::clone(&pending_check),
+            pending_apply: Arc::clone(&pending_apply),
+            found_update: prefound_update,
+            should_exit_for_update: false,
             result: DialogResult::Closed,
             done: false,
             dpi,
@@ -475,6 +694,19 @@ pub fn show_modern_dialog(
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         InvalidateRect(hwnd, null(), 1);
+
+        if start_spinner {
+            SetTimer(hwnd, TIMER_SPINNER, 350, None);
+            let hwnd_raw = hwnd as isize;
+            let slot = Arc::clone(&pending_check);
+            std::thread::spawn(move || {
+                let outcome = updater::check_for_update(None);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(outcome);
+                }
+                PostMessageW(hwnd_raw as HWND, WM_DIALOG_CHECK_DONE, 0, 0);
+            });
+        }
 
         let mut msg: MSG = std::mem::zeroed();
         while !state.done {
@@ -511,6 +743,7 @@ pub fn show_modern_dialog(
         }
 
         KillTimer(hwnd, TIMER_FEEDBACK_RESET);
+        KillTimer(hwnd, TIMER_SPINNER);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DestroyWindow(hwnd);
 
@@ -532,7 +765,13 @@ pub fn show_modern_dialog(
             DestroyIcon(app_icon);
         }
 
-        state.result
+        (
+            state.result,
+            ManualUpdateOutcome {
+                found_update: state.found_update,
+                should_exit_for_update: state.should_exit_for_update,
+            },
+        )
     }
 }
 
@@ -761,8 +1000,42 @@ unsafe extern "system" fn dialog_wnd_proc(
                     if was_pressed == Some(btn_id) {
                         match btn_id {
                             ButtonId::Primary => {
-                                state.result = DialogResult::PrimaryAction;
-                                state.done = true;
+                                if state.live_update_mode {
+                                    if let Some(info) = state.found_update.clone() {
+                                        state.spinner_active = true;
+                                        state.spinner_tick = 0;
+                                        state.base_spinner_heading =
+                                            format!("Baixando v{}", info.version);
+                                        state.heading = format!("{}...", state.base_spinner_heading);
+                                        state.subtitle =
+                                            "Baixando e verificando integridade SHA-256..."
+                                                .to_string();
+                                        state.set_edit_text(&format!(
+                                            "Baixando atualização v{} do GitHub...\nVerificando hash SHA-256 antes de instalar.\n\nAguarde alguns segundos.",
+                                            info.version
+                                        ));
+                                        state.rebuild_buttons(None, false);
+                                        SetTimer(hwnd, TIMER_SPINNER, 350, None);
+
+                                        let hwnd_raw = hwnd as isize;
+                                        let slot = Arc::clone(&state.pending_apply);
+                                        std::thread::spawn(move || {
+                                            let res = updater::apply_update(&info);
+                                            if let Ok(mut guard) = slot.lock() {
+                                                *guard = Some(res);
+                                            }
+                                            PostMessageW(
+                                                hwnd_raw as HWND,
+                                                WM_DIALOG_APPLY_DONE,
+                                                0,
+                                                0,
+                                            );
+                                        });
+                                    }
+                                } else {
+                                    state.result = DialogResult::PrimaryAction;
+                                    state.done = true;
+                                }
                             }
                             ButtonId::Copy => {
                                 let (text, feedback) =
@@ -818,6 +1091,95 @@ unsafe extern "system" fn dialog_wnd_proc(
                     state.feedback_btn = None;
                     state.feedback_text = None;
                     InvalidateRect(hwnd, null(), 0);
+                } else if wparam == TIMER_SPINNER && state.spinner_active {
+                    state.spinner_tick = (state.spinner_tick + 1) % 4;
+                    let dots = match state.spinner_tick {
+                        0 => ".",
+                        1 => "..",
+                        2 => "...",
+                        _ => "",
+                    };
+                    state.heading = format!("{}{dots}", state.base_spinner_heading);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_DIALOG_CHECK_DONE => {
+                KillTimer(hwnd, TIMER_SPINNER);
+                state.spinner_active = false;
+                let outcome = state.pending_check.lock().ok().and_then(|mut g| g.take());
+                if let Some(outcome) = outcome {
+                    match outcome {
+                        CheckOutcome::UpdateAvailable { info, .. } => {
+                            state.kind = DialogKind::Update;
+                            state.heading = format!("Atualização v{} disponível", info.version);
+                            state.subtitle =
+                                "Clique no ícone de download abaixo para baixar e instalar"
+                                    .to_string();
+                            let body = format_update_available_body(&info);
+                            state.default_copy_text = info.html_url.clone();
+                            state.set_edit_text(&body);
+                            state.found_update = Some(info);
+                            state.rebuild_buttons(Some("Baixar e instalar atualização"), true);
+                        }
+                        CheckOutcome::UpToDate { .. } | CheckOutcome::NotModified => {
+                            state.kind = DialogKind::UpToDate;
+                            state.heading = "Você já está na versão mais recente".to_string();
+                            state.subtitle =
+                                "Nenhuma atualização disponível no momento".to_string();
+                            let mode = if updater::is_installed_mode() {
+                                "Instalado"
+                            } else {
+                                "Portátil"
+                            };
+                            let body = format!(
+                                "Status: Aplicativo atualizado!\nVersão instalada: v{CURRENT_VERSION}\nModo: {mode}\nBuild: {} ({}, {})\nRepositório: https://github.com/vluzrmos/windows-qr-reader",
+                                env!("BUILD_GIT_HASH"),
+                                env!("BUILD_PROFILE"),
+                                env!("BUILD_TARGET"),
+                            );
+                            state.default_copy_text = body.clone();
+                            state.set_edit_text(&body);
+                            state.rebuild_buttons(None, true);
+                        }
+                        CheckOutcome::Error(err) => {
+                            state.kind = DialogKind::Warning;
+                            state.heading =
+                                "Não foi possível verificar atualizações".to_string();
+                            state.subtitle =
+                                "Verifique sua conexão com a internet e tente novamente"
+                                    .to_string();
+                            state.set_edit_text(&err);
+                            state.rebuild_buttons(None, true);
+                        }
+                    }
+                    InvalidateRect(hwnd, null(), 1);
+                }
+                0
+            }
+            WM_DIALOG_APPLY_DONE => {
+                KillTimer(hwnd, TIMER_SPINNER);
+                state.spinner_active = false;
+                let res = state.pending_apply.lock().ok().and_then(|mut g| g.take());
+                if let Some(res) = res {
+                    match res {
+                        Ok(true) => {
+                            state.should_exit_for_update = true;
+                            state.done = true;
+                        }
+                        Ok(false) => {
+                            state.done = true;
+                        }
+                        Err(err) => {
+                            state.kind = DialogKind::Warning;
+                            state.heading = "Falha ao atualizar".to_string();
+                            state.subtitle =
+                                "Não foi possível concluir a atualização".to_string();
+                            state.set_edit_text(&err);
+                            state.rebuild_buttons(None, true);
+                            InvalidateRect(hwnd, null(), 1);
+                        }
+                    }
                 }
                 0
             }
@@ -839,7 +1201,11 @@ unsafe extern "system" fn dialog_wnd_proc(
                 let pad = state.scale(22);
 
                 // 1. Category pill badge
-                let badge_w = state.scale(56);
+                let badge_w = match state.kind {
+                    DialogKind::Update => state.scale(68),
+                    DialogKind::UpToDate | DialogKind::About => state.scale(62),
+                    _ => state.scale(56),
+                };
                 let badge_h = state.scale(22);
                 let mut badge_rc = RECT {
                     left: pad,

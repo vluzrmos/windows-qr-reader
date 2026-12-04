@@ -5,8 +5,8 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{HWND, MAX_PATH};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteObject,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
+    DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, HICON, ICONINFO, SW_SHOWNORMAL,
+    CreateIconIndirect, DI_NORMAL, DrawIconEx, HICON, ICONINFO, SW_SHOWNORMAL,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -195,6 +195,78 @@ pub fn create_qr_icon() -> HICON {
                     0xFFF8_FAFC // crisp white
                 };
                 pixels[(y * SIZE + x) as usize] = color;
+            }
+        }
+
+        let mask_bits = [0u8; ((SIZE * SIZE) / 8) as usize];
+        let hbm_mask = CreateBitmap(SIZE, SIZE, 1, 1, mask_bits.as_ptr() as *const _);
+        let icon_info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+
+        let hicon = CreateIconIndirect(&icon_info);
+        DeleteObject(hbm_color);
+        DeleteObject(hbm_mask);
+        hicon
+    }
+}
+
+/// Renders a copy of `base_icon` with a vibrant orange-red notification dot (`#F97316`)
+/// and dark border in the top-right corner to indicate an available update.
+pub fn create_badged_tray_icon(base_icon: HICON) -> HICON {
+    const SIZE: i32 = 32;
+
+    unsafe {
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = SIZE;
+        bmi.bmiHeader.biHeight = -SIZE; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits: *mut std::ffi::c_void = null_mut();
+        let hbm_color =
+            CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if hbm_color.is_null() || bits.is_null() {
+            return null_mut();
+        }
+
+        let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, (SIZE * SIZE) as usize);
+        pixels.fill(0);
+
+        let mem_dc = CreateCompatibleDC(null_mut());
+        if !mem_dc.is_null() {
+            let old = SelectObject(mem_dc, hbm_color);
+            if !base_icon.is_null() {
+                DrawIconEx(mem_dc, 0, 0, base_icon, SIZE, SIZE, 0, null_mut(), DI_NORMAL);
+            }
+            SelectObject(mem_dc, old);
+            DeleteDC(mem_dc);
+        }
+
+        // Draw crisp anti-aliased notification dot in the top-right corner (center ~ 24.5, 7.5)
+        let cx = 24.5_f32;
+        let cy = 7.5_f32;
+        let r_inner = 5.3_f32;
+        let r_outer = 7.0_f32;
+
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let dx = (x as f32 + 0.5) - cx;
+                let dy = (y as f32 + 0.5) - cy;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= r_inner {
+                    // Vibrant orange-red #F97316 (BGRA: B=16, G=73, R=F9, A=FF)
+                    pixels[(y * SIZE + x) as usize] = 0xFFF9_7316;
+                } else if dist <= r_outer {
+                    // Dark slate outline #0F172A for high contrast on both light & dark taskbars
+                    pixels[(y * SIZE + x) as usize] = 0xFF0F_172A;
+                }
             }
         }
 

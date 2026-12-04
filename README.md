@@ -32,7 +32,20 @@ Escrito em Rust puro com APIs nativas Win32 + DWM (~1 MB de executável, ~9 MB d
   - Botões mnemônicos com ícones vetoriais e **tooltips flutuantes** ao passar o mouse.
   - **Copiar inteligente:** copia apenas o trecho selecionado (ou o conteúdo principal se nada estiver selecionado) com feedback visual imediato.
   - **Salvar como...:** pré-definido em `.txt`, com suporte livre a qualquer outra extensão (`.json`, `.csv`, `.md`, etc.).
-- **Privacidade total:** funciona **100% offline** — nenhuma captura, imagem ou conteúdo é enviado para serviços externos.
+- **Atualizações pelo GitHub Releases (opcional):**
+  - Desativada por padrão (mantém o app **100% offline** até você optar por verificar).
+  - Pelo menu do botão direito você pode usar **Verificar atualizações** (manual) ou marcar **Verificar atualizações automaticamente** (verifica a cada 5 minutos em segundo plano usando `ETag`).
+  - Quando há nova versão, o ícone da bandeja exibe uma **bolinha laranja** no canto superior direito e só baixa/instala após sua confirmação no diálogo (com validação `SHA-256` contra `SHA256SUMS.txt`, tanto no modo portátil quanto no instalador).
+- **Privacidade total:** nenhuma captura de tela, imagem ou conteúdo de QR Code sai da sua máquina.
+
+---
+
+## Download e Instalação
+
+A cada release publicada (tag `v*`), o GitHub Actions gera automaticamente:
+- **Instalador Windows (`windows-qr-reader-setup-x64.exe`):** instala por usuário (sem exigir admin), com opção de iniciar com o Windows e atualização silenciosa.
+- **Executável Portátil (`windows-qr-reader-portable-x64.exe`):** pronto para rodar de qualquer pasta, com auto-atualização no próprio arquivo.
+- **`SHA256SUMS.txt`:** hashes SHA-256 para validação de integridade.
 
 ---
 
@@ -62,17 +75,22 @@ cargo test
 ## Estrutura do projeto
 
 ```text
+├── .github/workflows/
+│   └── release.yml    # Build automático do portátil, instalador e GitHub Release
+├── installer/
+│   └── setup.iss      # Script Inno Setup do instalador Windows
 ├── assets/
 │   ├── app.ico        # Ícone multi-resolução embutido no .exe
 │   ├── icon.png       # Ícone 256×256 para documentação
 │   └── demo.gif       # Demonstração animada
 ├── src/
 │   ├── main.rs        # Ponto de entrada, DPI awareness e instância única
-│   ├── tray.rs        # Ícone na bandeja, menu de contexto e notificações
+│   ├── tray.rs        # Ícone na bandeja (com badge de update), menu e notificações
 │   ├── capture.rs     # Overlay de seleção de área multi-monitor
 │   ├── dialog.rs      # Janela moderna Windows 11 Dark com tooltips e Salvar como
 │   ├── qr.rs          # Decodificação (rqrr), parser, perfil Wi-Fi e testes
-│   └── win_util.rs    # Utilitários Win32 (clipboard, diálogos de arquivo, ShellExecute)
+│   ├── updater.rs     # Verificador/instalador de atualizações via GitHub + WinHTTP
+│   └── win_util.rs    # Utilitários Win32 (clipboard, diálogos de arquivo, ícones)
 ├── app.manifest       # Manifesto Common-Controls v6 + PerMonitorV2
 └── build.rs           # Incorporação do ícone e manifesto no executável
 ```
