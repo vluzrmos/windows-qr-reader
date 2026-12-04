@@ -439,31 +439,82 @@ fn add_wifi_profile(wifi: &WifiConfig) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qrcode::{Color, QrCode};
+
+    /// Renders a real QR code into a grayscale image for end-to-end decoding tests.
+    fn render_qr_gray(payload: &str, module_px: u32, quiet_zone: u32, inverted: bool) -> GrayImage {
+        let code = QrCode::new(payload.as_bytes()).expect("payload should fit in QR code");
+        let qr_w = code.width() as u32;
+        let total = (qr_w + quiet_zone * 2) * module_px;
+
+        let (dark_val, light_val) = if inverted { (245u8, 15u8) } else { (10u8, 250u8) };
+        let mut img = GrayImage::from_pixel(total, total, image::Luma([light_val]));
+
+        for y in 0..qr_w {
+            for x in 0..qr_w {
+                if code[(x as usize, y as usize)] == Color::Dark {
+                    let px_x = (x + quiet_zone) * module_px;
+                    let px_y = (y + quiet_zone) * module_px;
+                    for dy in 0..module_px {
+                        for dx in 0..module_px {
+                            img.put_pixel(px_x + dx, px_y + dy, image::Luma([dark_val]));
+                        }
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    fn decode_and_parse(payload: &str) -> QrContent {
+        let img = render_qr_gray(payload, 6, 4, false);
+        let decoded = decode_qr_from_gray(&img)
+            .unwrap_or_else(|| panic!("failed to decode QR for payload: {payload}"));
+        assert_eq!(decoded, payload);
+        parse_qr_content(&decoded)
+    }
+
+    // --- Links / URLs ---
 
     #[test]
-    fn parses_links() {
+    fn decodes_and_parses_links() {
         assert_eq!(
-            parse_qr_content("https://example.com/test"),
+            decode_and_parse("https://example.com/path?a=1&b=2#sec"),
             QrContent::Link {
-                raw: "https://example.com/test".into(),
-                url: "https://example.com/test".into()
+                raw: "https://example.com/path?a=1&b=2#sec".into(),
+                url: "https://example.com/path?a=1&b=2#sec".into(),
             }
         );
         assert_eq!(
-            parse_qr_content("www.google.com"),
+            decode_and_parse("http://localhost:8080/health"),
+            QrContent::Link {
+                raw: "http://localhost:8080/health".into(),
+                url: "http://localhost:8080/health".into(),
+            }
+        );
+        assert_eq!(
+            decode_and_parse("www.google.com"),
             QrContent::Link {
                 raw: "www.google.com".into(),
-                url: "https://www.google.com".into()
+                url: "https://www.google.com".into(),
+            }
+        );
+        assert_eq!(
+            decode_and_parse("HTTPS://RUST-LANG.ORG"),
+            QrContent::Link {
+                raw: "HTTPS://RUST-LANG.ORG".into(),
+                url: "HTTPS://RUST-LANG.ORG".into(),
             }
         );
     }
 
+    // --- Wi-Fi ---
+
     #[test]
-    fn parses_wifi_with_escapes() {
+    fn decodes_and_parses_wifi_wpa_with_escapes() {
         let raw = r"WIFI:T:WPA;S:Minha\;Rede;P:s3nha\:123\\!;H:true;;";
-        let parsed = parse_qr_content(raw);
         assert_eq!(
-            parsed,
+            decode_and_parse(raw),
             QrContent::Wifi(WifiConfig {
                 ssid: "Minha;Rede".into(),
                 password: "s3nha:123\\!".into(),
@@ -474,16 +525,206 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_wlan_xml() {
-        let cfg = WifiConfig {
+    fn decodes_and_parses_wifi_variants() {
+        // Open network (nopass)
+        assert_eq!(
+            decode_and_parse("WIFI:T:nopass;S:CafePublico;;"),
+            QrContent::Wifi(WifiConfig {
+                ssid: "CafePublico".into(),
+                password: "".into(),
+                auth_type: "nopass".into(),
+                hidden: false,
+            })
+        );
+
+        // WPA3 / SAE
+        assert_eq!(
+            decode_and_parse("WIFI:T:WPA3;S:Escritorio5G;P:S3nhaForte!2026;H:false;;"),
+            QrContent::Wifi(WifiConfig {
+                ssid: "Escritorio5G".into(),
+                password: "S3nhaForte!2026".into(),
+                auth_type: "WPA3".into(),
+                hidden: false,
+            })
+        );
+
+        // WEP
+        assert_eq!(
+            decode_and_parse("WIFI:T:WEP;S:LegacyNet;P:1234567890;;"),
+            QrContent::Wifi(WifiConfig {
+                ssid: "LegacyNet".into(),
+                password: "1234567890".into(),
+                auth_type: "WEP".into(),
+                hidden: false,
+            })
+        );
+
+        // Lowercase prefix and omitted T: (defaults to WPA when password is present)
+        assert_eq!(
+            decode_and_parse("wifi:S:Casa;P:minhasenha;;"),
+            QrContent::Wifi(WifiConfig {
+                ssid: "Casa".into(),
+                password: "minhasenha".into(),
+                auth_type: "WPA".into(),
+                hidden: false,
+            })
+        );
+    }
+
+    #[test]
+    fn wifi_without_ssid_falls_back_to_text() {
+        let raw = "WIFI:T:WPA;P:12345678;;";
+        assert_eq!(decode_and_parse(raw), QrContent::Text(raw.into()));
+    }
+
+    #[test]
+    fn builds_valid_wlan_xml_for_all_security_types() {
+        // WPA2 with XML special chars
+        let wpa2 = WifiConfig {
             ssid: "Cafe & WiFi".into(),
-            password: "pass<123>".into(),
+            password: "pass<123>\"'".into(),
             auth_type: "WPA".into(),
             hidden: false,
         };
-        let xml = build_wlan_profile_xml(&cfg);
+        let xml = build_wlan_profile_xml(&wpa2);
         assert!(xml.contains("<name>Cafe &amp; WiFi</name>"));
-        assert!(xml.contains("<keyMaterial>pass&lt;123&gt;</keyMaterial>"));
+        assert!(xml.contains("<keyMaterial>pass&lt;123&gt;&quot;&apos;</keyMaterial>"));
         assert!(xml.contains("<authentication>WPA2PSK</authentication>"));
+        assert!(xml.contains("<encryption>AES</encryption>"));
+        assert!(!xml.contains("<nonBroadcast>true</nonBroadcast>"));
+
+        // WPA3 hidden
+        let wpa3 = WifiConfig {
+            ssid: "Secreta".into(),
+            password: "ultra-secret-password".into(),
+            auth_type: "WPA3".into(),
+            hidden: true,
+        };
+        let xml3 = build_wlan_profile_xml(&wpa3);
+        assert!(xml3.contains("<authentication>WPA3SAE</authentication>"));
+        assert!(xml3.contains("<nonBroadcast>true</nonBroadcast>"));
+
+        // WEP
+        let wep = WifiConfig {
+            ssid: "OldRouter".into(),
+            password: "ABCDE".into(),
+            auth_type: "WEP".into(),
+            hidden: false,
+        };
+        let xml_wep = build_wlan_profile_xml(&wep);
+        assert!(xml_wep.contains("<encryption>WEP</encryption>"));
+        assert!(xml_wep.contains("<keyType>networkKey</keyType>"));
+
+        // Open network
+        let open = WifiConfig {
+            ssid: "Livre".into(),
+            password: "".into(),
+            auth_type: "nopass".into(),
+            hidden: false,
+        };
+        let xml_open = build_wlan_profile_xml(&open);
+        assert!(xml_open.contains("<authentication>open</authentication>"));
+        assert!(xml_open.contains("<encryption>none</encryption>"));
+        assert!(!xml_open.contains("<sharedKey>"));
+    }
+
+    // --- Telefone ---
+
+    #[test]
+    fn decodes_phone_qr_codes() {
+        for payload in ["tel:+5511999998888", "TEL:+1-800-555-0199"] {
+            assert_eq!(decode_and_parse(payload), QrContent::Text(payload.into()));
+        }
+    }
+
+    // --- E-mail ---
+
+    #[test]
+    fn decodes_email_qr_codes() {
+        let mailto = "mailto:contato@exemplo.com?subject=Orcamento&body=Ola%20equipe";
+        assert_eq!(decode_and_parse(mailto), QrContent::Text(mailto.into()));
+
+        let matmsg = "MATMSG:TO:suporte@exemplo.com;SUB:Duvida;BODY:Preciso de ajuda;;";
+        assert_eq!(decode_and_parse(matmsg), QrContent::Text(matmsg.into()));
+    }
+
+    // --- SMS ---
+
+    #[test]
+    fn decodes_sms_qr_code() {
+        let sms = "SMSTO:+5511988887777:Ola, tudo bem?";
+        assert_eq!(decode_and_parse(sms), QrContent::Text(sms.into()));
+    }
+
+    // --- Contatos (vCard e MeCard) ---
+
+    #[test]
+    fn decodes_vcard_and_mecard_qr_codes() {
+        let vcard = "BEGIN:VCARD\nVERSION:3.0\nN:Silva;João;;;\nFN:João Silva\nTEL;TYPE=CELL:+5511912345678\nEMAIL:joao@exemplo.com\nEND:VCARD";
+        assert_eq!(decode_and_parse(vcard), QrContent::Text(vcard.into()));
+
+        let mecard = "MECARD:N:Souza,Maria;TEL:+5521987654321;EMAIL:maria@exemplo.com;;";
+        assert_eq!(decode_and_parse(mecard), QrContent::Text(mecard.into()));
+    }
+
+    // --- Geolocalização ---
+
+    #[test]
+    fn decodes_geo_qr_code() {
+        let geo = "geo:-23.550520,-46.633308?q=Praca+da+Se";
+        assert_eq!(decode_and_parse(geo), QrContent::Text(geo.into()));
+    }
+
+    // --- PIX (BR Code / EMVCo) ---
+
+    #[test]
+    fn decodes_pix_brcode_qr_code() {
+        let pix = "00020126360014br.gov.bcb.pix0114+5511999998888520400005303986540510.005802BR5913Fulano de Tal6009Sao Paulo62070503***63041D3D";
+        assert_eq!(decode_and_parse(pix), QrContent::Text(pix.into()));
+    }
+
+    // --- Evento de calendário (iCalendar) ---
+
+    #[test]
+    fn decodes_calendar_event_qr_code() {
+        let vevent = "BEGIN:VEVENT\nSUMMARY:Reunião de Projeto\nDTSTART:20261210T140000Z\nDTEND:20261210T150000Z\nLOCATION:Sala 3\nEND:VEVENT";
+        assert_eq!(decode_and_parse(vevent), QrContent::Text(vevent.into()));
+    }
+
+    // --- Texto Unicode / JSON ---
+
+    #[test]
+    fn decodes_unicode_text_and_json_qr_codes() {
+        let pt = "Atenção: promoção válida até amanhã (100% grátis)!";
+        assert_eq!(decode_and_parse(pt), QrContent::Text(pt.into()));
+
+        let json = r#"{"id":42,"ativo":true,"nome":"QR Reader"}"#;
+        assert_eq!(decode_and_parse(json), QrContent::Text(json.into()));
+    }
+
+    // --- Condições visuais (modo escuro / invertido, QR pequeno, imagem vazia) ---
+
+    #[test]
+    fn decodes_inverted_dark_mode_qr_code() {
+        let payload = "https://github.com/rust-lang/rust";
+        let inverted_img = render_qr_gray(payload, 6, 4, true);
+        let decoded = decode_qr_from_gray(&inverted_img)
+            .expect("should decode inverted (light-on-dark) QR code");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn decodes_small_low_res_qr_code() {
+        let payload = "tel:+5511999998888";
+        let tiny_img = render_qr_gray(payload, 2, 2, false);
+        let decoded = decode_qr_from_gray(&tiny_img)
+            .expect("should decode small QR code via 2x upscale");
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn returns_none_for_blank_image() {
+        let blank = GrayImage::from_pixel(200, 200, image::Luma([240u8]));
+        assert_eq!(decode_qr_from_gray(&blank), None);
     }
 }
