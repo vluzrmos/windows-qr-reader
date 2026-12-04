@@ -13,7 +13,8 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -96,6 +97,39 @@ pub fn open_image_file_dialog(owner: HWND) -> Option<PathBuf> {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER;
 
     let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok != 0 {
+        let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let path = String::from_utf16_lossy(&file_buf[..len]);
+        Some(PathBuf::from(path))
+    } else {
+        None
+    }
+}
+
+pub fn save_text_file_dialog(owner: HWND, default_name: &str) -> Option<PathBuf> {
+    let filter: Vec<u16> = "Arquivo de texto (*.txt)\0*.txt\0Todos os arquivos (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide("Salvar conteúdo do QR Code");
+    let def_ext = to_wide("txt");
+
+    let mut file_buf = vec![0u16; MAX_PATH as usize * 4];
+    let default_w = to_wide(default_name);
+    let copy_len = default_w.len().min(file_buf.len());
+    file_buf[..copy_len].copy_from_slice(&default_w[..copy_len]);
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetSaveFileNameW(&mut ofn) };
     if ok != 0 {
         let len = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
         let path = String::from_utf16_lossy(&file_buf[..len]);

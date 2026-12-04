@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::Once;
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -10,41 +10,43 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW,
-    HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromPoint, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETMARGINS, EM_SETSEL};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow,
-    DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW,
-    GetWindowTextLengthW, GetWindowTextW, HICON, IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer,
-    LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG, PM_NOREMOVE, PeekMessageW, RegisterClassExW,
-    SW_SHOW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TranslateMessage, WM_CLOSE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT,
-    WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP,
-    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, GWLP_USERDATA, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HICON,
+    IDC_ARROW, IDC_HAND, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MSG,
+    PM_NOREMOVE, PeekMessageW, RegisterClassExW, SW_SHOW, SendMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
 };
 
-use crate::win_util::{copy_to_clipboard, to_wide};
+use crate::win_util::{copy_to_clipboard, save_text_file_dialog, to_wide};
 
 static REGISTER_DIALOG_CLASS: Once = Once::new();
 const DIALOG_CLASS_NAME: &str = "QrReaderModernDialogClass";
 
-const TIMER_COPIED_RESET: usize = 1;
+const TIMER_FEEDBACK_RESET: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const EC_LEFTMARGIN: usize = 1;
 const EC_RIGHTMARGIN: usize = 2;
 
 // Color palette (COLORREF = 0x00BBGGRR)
 const COL_BG: u32 = 0x002A_170F; // #0F172A deep slate
 const COL_SURFACE: u32 = 0x003B_291E; // #1E293B elevated slate
+const COL_TOOLTIP_BG: u32 = 0x001E_110A; // #0A111E dark tooltip pill
 const COL_BORDER: u32 = 0x0055_3333; // #334155 border
 const COL_TEXT: u32 = 0x00FC_FAF8; // #F8FAFC primary text
 const COL_MUTED: u32 = 0x00B8_A394; // #94A3B8 muted text
@@ -56,6 +58,14 @@ const COL_SECONDARY_HOVER: u32 = 0x0069_5547; // #475569 slate-600
 const COL_GHOST: u32 = 0x003B_291E; // #1E293B
 const COL_GHOST_HOVER: u32 = 0x0055_3333; // #334155
 const COL_SUCCESS: u32 = 0x0081_B910; // #10B981 emerald-500
+
+// Segoe MDL2 Assets / Segoe Fluent Icons glyph codepoints
+const ICON_OPEN_LINK: &str = "\u{E8A7}"; // OpenInNewWindow
+const ICON_WIFI: &str = "\u{E701}"; // Wifi
+const ICON_COPY: &str = "\u{E8C8}"; // Copy
+const ICON_SAVE_AS: &str = "\u{E792}"; // SaveAs
+const ICON_CLOSE: &str = "\u{E711}"; // Cancel
+const ICON_CHECK: &str = "\u{E73E}"; // CheckMark
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DialogKind {
@@ -83,6 +93,14 @@ impl DialogKind {
             DialogKind::Warning => 0x000B_9EF5, // #F59E0B amber
         }
     }
+
+    fn primary_icon(self) -> &'static str {
+        match self {
+            DialogKind::Link => ICON_OPEN_LINK,
+            DialogKind::Wifi => ICON_WIFI,
+            _ => ICON_OPEN_LINK,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,12 +113,14 @@ pub enum DialogResult {
 enum ButtonId {
     Primary,
     Copy,
+    SaveAs,
     Close,
 }
 
 struct UiButton {
     id: ButtonId,
-    label: String,
+    icon: &'static str,
+    tooltip: String,
     rect: RECT,
 }
 
@@ -108,13 +128,17 @@ struct DialogState {
     kind: DialogKind,
     heading: String,
     subtitle: String,
+    full_content: String,
     default_copy_text: String,
     edit_hwnd: HWND,
     card_rect: RECT,
+    tooltip_y: i32,
     buttons: Vec<UiButton>,
     hovered: Option<ButtonId>,
     pressed: Option<ButtonId>,
-    copied_label: Option<String>,
+    tracking_mouse: bool,
+    feedback_btn: Option<ButtonId>,
+    feedback_text: Option<String>,
     result: DialogResult,
     done: bool,
     dpi: i32,
@@ -124,7 +148,8 @@ struct DialogState {
     font_title: HFONT,
     font_sub: HFONT,
     font_body: HFONT,
-    font_btn: HFONT,
+    font_icon: HFONT,
+    font_tooltip: HFONT,
 }
 
 impl DialogState {
@@ -194,7 +219,7 @@ pub fn show_modern_dialog(
             0,
             0,
             520,
-            340,
+            360,
             null_mut(),
             null_mut(),
             hinstance,
@@ -245,8 +270,8 @@ pub fn show_modern_dialog(
         let dpi = (GetDpiForWindow(hwnd) as i32).max(96);
         let s = |px: i32| (px * dpi + 48) / 96;
 
-        let win_w = s(540);
-        let win_h = s(350);
+        let win_w = s(520);
+        let win_h = s(360);
 
         // Center on the monitor containing the mouse cursor
         let mut cursor = POINT { x: 0, y: 0 };
@@ -285,11 +310,13 @@ pub fn show_modern_dialog(
         let ch = client.bottom - client.top;
 
         let pad = s(22);
-        let card_top = s(92);
-        let btn_h = s(38);
-        let btn_bottom = ch - pad;
-        let btn_top = btn_bottom - btn_h;
-        let card_bottom = btn_top - s(18);
+        let card_top = s(90);
+        let btn_size = s(42);
+        let btn_bottom = ch - s(18);
+        let btn_top = btn_bottom - btn_size;
+        let tooltip_h = s(26);
+        let tooltip_y = btn_top - tooltip_h - s(6);
+        let card_bottom = tooltip_y - s(10);
 
         let card_rect = RECT {
             left: pad,
@@ -305,7 +332,8 @@ pub fn show_modern_dialog(
         let font_title = make_font("Segoe UI", s(21), 600);
         let font_sub = make_font("Segoe UI", s(13), 400);
         let font_body = make_font("Consolas", s(15), 400);
-        let font_btn = make_font("Segoe UI", s(14), 600);
+        let font_icon = make_font("Segoe MDL2 Assets", s(18), 400);
+        let font_tooltip = make_font("Segoe UI", s(12), 600);
 
         // Create native read-only multiline selectable EDIT box inside the card
         let edit_class = to_wide("EDIT");
@@ -342,65 +370,70 @@ pub fn show_modern_dialog(
                 EC_LEFTMARGIN | EC_RIGHTMARGIN,
                 ((margin_px << 16) | margin_px) as LPARAM,
             );
-            // Put caret at start without pre-highlighting everything
             SendMessageW(edit_hwnd, EM_SETSEL, 0, 0);
         }
 
-        // Build bottom button layout
+        // Build bottom mnemonic icon button bar
         let gap = s(10);
-        let close_w = s(86);
-        let close_rect = RECT {
-            left: cw - pad - close_w,
-            top: btn_top,
-            right: cw - pad,
-            bottom: btn_bottom,
-        };
-
         let mut buttons = Vec::new();
-        let mut right_cursor = close_rect.left - gap;
-
-        if default_copy_text.is_some() {
-            let copy_w = if primary_button_label.is_some() {
-                s(188)
-            } else {
-                s(230)
-            };
-            let copy_rect = RECT {
-                left: right_cursor - copy_w,
-                top: btn_top,
-                right: right_cursor,
-                bottom: btn_bottom,
-            };
-            right_cursor = copy_rect.left - gap;
-            buttons.push(UiButton {
-                id: ButtonId::Copy,
-                label: "Copiar para transferência".to_string(),
-                rect: copy_rect,
-            });
-        }
+        let mut x_cursor = pad;
 
         if let Some(primary_label) = primary_button_label {
-            let primary_rect = RECT {
-                left: pad,
-                top: btn_top,
-                right: right_cursor.max(pad + s(150)),
-                bottom: btn_bottom,
-            };
             buttons.push(UiButton {
                 id: ButtonId::Primary,
-                label: primary_label.to_string(),
-                rect: primary_rect,
+                icon: kind.primary_icon(),
+                tooltip: primary_label.to_string(),
+                rect: RECT {
+                    left: x_cursor,
+                    top: btn_top,
+                    right: x_cursor + btn_size,
+                    bottom: btn_bottom,
+                },
+            });
+            x_cursor += btn_size + gap;
+        }
+
+        if default_copy_text.is_some() {
+            buttons.push(UiButton {
+                id: ButtonId::Copy,
+                icon: ICON_COPY,
+                tooltip: "Copiar para área de transferência".to_string(),
+                rect: RECT {
+                    left: x_cursor,
+                    top: btn_top,
+                    right: x_cursor + btn_size,
+                    bottom: btn_bottom,
+                },
+            });
+            x_cursor += btn_size + gap;
+
+            buttons.push(UiButton {
+                id: ButtonId::SaveAs,
+                icon: ICON_SAVE_AS,
+                tooltip: "Salvar como... (.txt ou outra extensão)".to_string(),
+                rect: RECT {
+                    left: x_cursor,
+                    top: btn_top,
+                    right: x_cursor + btn_size,
+                    bottom: btn_bottom,
+                },
             });
         }
 
         buttons.push(UiButton {
             id: ButtonId::Close,
-            label: "Fechar".to_string(),
-            rect: close_rect,
+            icon: ICON_CLOSE,
+            tooltip: "Fechar (Esc)".to_string(),
+            rect: RECT {
+                left: cw - pad - btn_size,
+                top: btn_top,
+                right: cw - pad,
+                bottom: btn_bottom,
+            },
         });
 
         let subtitle = if default_copy_text.is_some() {
-            "Selecione parte do texto abaixo ou clique em Copiar".to_string()
+            "Selecione parte do texto ou passe o mouse nos ícones abaixo".to_string()
         } else {
             "Detalhes do aviso".to_string()
         };
@@ -409,13 +442,17 @@ pub fn show_modern_dialog(
             kind,
             heading: heading.to_string(),
             subtitle,
+            full_content: selectable_content.to_string(),
             default_copy_text: default_copy_text.unwrap_or(selectable_content).to_string(),
             edit_hwnd,
             card_rect,
+            tooltip_y,
             buttons,
             hovered: None,
             pressed: None,
-            copied_label: None,
+            tracking_mouse: false,
+            feedback_btn: None,
+            feedback_text: None,
             result: DialogResult::Closed,
             done: false,
             dpi,
@@ -425,7 +462,8 @@ pub fn show_modern_dialog(
             font_title,
             font_sub,
             font_body,
-            font_btn,
+            font_icon,
+            font_tooltip,
         });
 
         SetWindowLongPtrW(
@@ -444,7 +482,6 @@ pub fn show_modern_dialog(
                 break;
             }
 
-            // Support Ctrl+A inside the read-only EDIT box & ESC to close
             if msg.message == WM_KEYDOWN {
                 let vk = msg.wParam as u16;
                 if vk == VK_ESCAPE {
@@ -473,7 +510,7 @@ pub fn show_modern_dialog(
             DispatchMessageW(&msg);
         }
 
-        KillTimer(hwnd, TIMER_COPIED_RESET);
+        KillTimer(hwnd, TIMER_FEEDBACK_RESET);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         DestroyWindow(hwnd);
 
@@ -489,7 +526,8 @@ pub fn show_modern_dialog(
         DeleteObject(state.font_title);
         DeleteObject(state.font_sub);
         DeleteObject(state.font_body);
-        DeleteObject(state.font_btn);
+        DeleteObject(state.font_icon);
+        DeleteObject(state.font_tooltip);
         if !app_icon.is_null() {
             DestroyIcon(app_icon);
         }
@@ -591,6 +629,60 @@ unsafe fn fill_round_rect(
     }
 }
 
+unsafe fn draw_tooltip_pill(
+    hdc: HDC,
+    state: &DialogState,
+    client_w: i32,
+    anchor_btn: &UiButton,
+    text: &str,
+    is_success: bool,
+) {
+    unsafe {
+        SelectObject(hdc, state.font_tooltip as HGDIOBJ);
+        let text_w = to_wide(text);
+        let char_len = text_w.len().saturating_sub(1) as i32;
+        let mut sz = SIZE { cx: 0, cy: 0 };
+        GetTextExtentPoint32W(hdc, text_w.as_ptr(), char_len, &mut sz);
+
+        let pad_x = state.scale(12);
+        let pill_w = sz.cx + pad_x * 2;
+        let pill_h = state.scale(26);
+        let margin = state.scale(16);
+
+        let btn_center_x = (anchor_btn.rect.left + anchor_btn.rect.right) / 2;
+        let mut left = btn_center_x - pill_w / 2;
+        if left < margin {
+            left = margin;
+        }
+        if left + pill_w > client_w - margin {
+            left = (client_w - margin - pill_w).max(margin);
+        }
+
+        let mut rc = RECT {
+            left,
+            top: state.tooltip_y,
+            right: left + pill_w,
+            bottom: state.tooltip_y + pill_h,
+        };
+
+        let (fill, border, text_col) = if is_success {
+            (COL_SUCCESS, COL_SUCCESS, 0x0017_0F08)
+        } else {
+            (COL_TOOLTIP_BG, COL_BORDER, COL_TEXT)
+        };
+
+        fill_round_rect(hdc, &rc, state.scale(12), fill, border);
+        SetTextColor(hdc, text_col);
+        DrawTextW(
+            hdc,
+            text_w.as_ptr(),
+            -1,
+            &mut rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
 unsafe extern "system" fn dialog_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -625,10 +717,29 @@ unsafe extern "system" fn dialog_wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => {
+                if !state.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                    state.tracking_mouse = true;
+                }
                 let (x, y) = lparam_xy(lparam);
                 let hit = state.hit_test(x, y);
                 if hit != state.hovered {
                     state.hovered = hit;
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                state.tracking_mouse = false;
+                if state.hovered.is_some() || state.pressed.is_some() {
+                    state.hovered = None;
+                    state.pressed = None;
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -656,13 +767,39 @@ unsafe extern "system" fn dialog_wnd_proc(
                             ButtonId::Copy => {
                                 let (text, feedback) =
                                     if let Some(sel) = get_selected_edit_text(state.edit_hwnd) {
-                                        (sel, "✓ Seleção copiada!")
+                                        (sel, "Seleção copiada!")
                                     } else {
-                                        (state.default_copy_text.clone(), "✓ Copiado!")
+                                        (state.default_copy_text.clone(), "Copiado!")
                                     };
                                 if copy_to_clipboard(&text).is_ok() {
-                                    state.copied_label = Some(feedback.to_string());
-                                    SetTimer(hwnd, TIMER_COPIED_RESET, 1800, None);
+                                    state.feedback_btn = Some(ButtonId::Copy);
+                                    state.feedback_text = Some(feedback.to_string());
+                                    SetTimer(hwnd, TIMER_FEEDBACK_RESET, 1800, None);
+                                }
+                            }
+                            ButtonId::SaveAs => {
+                                let content_to_save =
+                                    get_selected_edit_text(state.edit_hwnd)
+                                        .unwrap_or_else(|| state.full_content.clone());
+                                if let Some(path) = save_text_file_dialog(hwnd, "qrcode.txt") {
+                                    match std::fs::write(&path, content_to_save.as_bytes()) {
+                                        Ok(()) => {
+                                            let fname = path
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("arquivo");
+                                            state.feedback_btn = Some(ButtonId::SaveAs);
+                                            state.feedback_text =
+                                                Some(format!("Salvo em {fname}"));
+                                            SetTimer(hwnd, TIMER_FEEDBACK_RESET, 2200, None);
+                                        }
+                                        Err(_) => {
+                                            state.feedback_btn = None;
+                                            state.feedback_text =
+                                                Some("Erro ao salvar arquivo".to_string());
+                                            SetTimer(hwnd, TIMER_FEEDBACK_RESET, 2200, None);
+                                        }
+                                    }
                                 }
                             }
                             ButtonId::Close => {
@@ -676,9 +813,10 @@ unsafe extern "system" fn dialog_wnd_proc(
                 0
             }
             WM_TIMER => {
-                if wparam == TIMER_COPIED_RESET {
-                    KillTimer(hwnd, TIMER_COPIED_RESET);
-                    state.copied_label = None;
+                if wparam == TIMER_FEEDBACK_RESET {
+                    KillTimer(hwnd, TIMER_FEEDBACK_RESET);
+                    state.feedback_btn = None;
+                    state.feedback_text = None;
                     InvalidateRect(hwnd, null(), 0);
                 }
                 0
@@ -694,6 +832,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                     bottom: 0,
                 };
                 GetClientRect(hwnd, &mut client);
+                let client_w = client.right - client.left;
                 FillRect(hdc, &client, state.bg_brush);
 
                 SetBkMode(hdc, TRANSPARENT as i32);
@@ -712,7 +851,7 @@ unsafe extern "system" fn dialog_wnd_proc(
                 fill_round_rect(hdc, &badge_rc, state.scale(10), badge_col, badge_col);
 
                 let old_font = SelectObject(hdc, state.font_badge as HGDIOBJ);
-                SetTextColor(hdc, 0x0017_0F08); // dark ink on vibrant pill
+                SetTextColor(hdc, 0x0017_0F08);
                 let badge_wstr = to_wide(state.kind.badge_text());
                 DrawTextW(
                     hdc,
@@ -767,59 +906,85 @@ unsafe extern "system" fn dialog_wnd_proc(
                     COL_BORDER,
                 );
 
-                // 5. Rounded Fluent buttons
-                SelectObject(hdc, state.font_btn as HGDIOBJ);
+                // 5. Floating tooltip pill (for hovered icon button or active feedback)
+                if let Some(hovered_id) = state.hovered {
+                    if let Some(btn) = state.buttons.iter().find(|b| b.id == hovered_id) {
+                        let is_fb = state.feedback_btn == Some(hovered_id);
+                        let label = if is_fb {
+                            state
+                                .feedback_text
+                                .as_deref()
+                                .unwrap_or(btn.tooltip.as_str())
+                        } else {
+                            btn.tooltip.as_str()
+                        };
+                        draw_tooltip_pill(hdc, state, client_w, btn, label, is_fb);
+                    }
+                } else if let (Some(fb_id), Some(fb_text)) =
+                    (state.feedback_btn, &state.feedback_text)
+                {
+                    if let Some(btn) = state.buttons.iter().find(|b| b.id == fb_id) {
+                        draw_tooltip_pill(hdc, state, client_w, btn, fb_text, true);
+                    }
+                }
+
+                // 6. Mnemonic icon buttons
+                SelectObject(hdc, state.font_icon as HGDIOBJ);
                 for btn in &state.buttons {
                     let is_hovered = state.hovered == Some(btn.id);
-                    let (fill, border, text_col, label_text) = match btn.id {
-                        ButtonId::Primary => (
-                            if is_hovered {
-                                COL_PRIMARY_HOVER
-                            } else {
-                                COL_PRIMARY
-                            },
-                            COL_PRIMARY_HOVER,
-                            0x0017_0F08,
-                            btn.label.as_str(),
-                        ),
-                        ButtonId::Copy => {
-                            if let Some(ref fb) = state.copied_label {
-                                (COL_SUCCESS, COL_SUCCESS, 0x0017_0F08, fb.as_str())
-                            } else {
-                                (
-                                    if is_hovered {
-                                        COL_SECONDARY_HOVER
-                                    } else {
-                                        COL_SECONDARY
-                                    },
-                                    COL_BORDER,
-                                    COL_TEXT,
-                                    btn.label.as_str(),
-                                )
-                            }
+                    let is_fb = state.feedback_btn == Some(btn.id);
+
+                    let (fill, border, icon_col, glyph) = if is_fb {
+                        (COL_SUCCESS, COL_SUCCESS, 0x0017_0F08, ICON_CHECK)
+                    } else {
+                        match btn.id {
+                            ButtonId::Primary => (
+                                if is_hovered {
+                                    COL_PRIMARY_HOVER
+                                } else {
+                                    COL_PRIMARY
+                                },
+                                COL_PRIMARY_HOVER,
+                                0x0017_0F08,
+                                btn.icon,
+                            ),
+                            ButtonId::Copy | ButtonId::SaveAs => (
+                                if is_hovered {
+                                    COL_SECONDARY_HOVER
+                                } else {
+                                    COL_SECONDARY
+                                },
+                                if is_hovered {
+                                    COL_PRIMARY_HOVER
+                                } else {
+                                    COL_BORDER
+                                },
+                                COL_TEXT,
+                                btn.icon,
+                            ),
+                            ButtonId::Close => (
+                                if is_hovered {
+                                    COL_GHOST_HOVER
+                                } else {
+                                    COL_GHOST
+                                },
+                                COL_BORDER,
+                                if is_hovered { COL_TEXT } else { COL_MUTED },
+                                btn.icon,
+                            ),
                         }
-                        ButtonId::Close => (
-                            if is_hovered {
-                                COL_GHOST_HOVER
-                            } else {
-                                COL_GHOST
-                            },
-                            COL_BORDER,
-                            COL_MUTED,
-                            btn.label.as_str(),
-                        ),
                     };
 
                     fill_round_rect(hdc, &btn.rect, state.scale(10), fill, border);
-                    SetTextColor(hdc, text_col);
-                    let mut text_rc = btn.rect;
-                    let label_w = to_wide(label_text);
+                    SetTextColor(hdc, icon_col);
+                    let mut icon_rc = btn.rect;
+                    let glyph_w = to_wide(glyph);
                     DrawTextW(
                         hdc,
-                        label_w.as_ptr(),
+                        glyph_w.as_ptr(),
                         -1,
-                        &mut text_rc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                        &mut icon_rc,
+                        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
                     );
                 }
 
