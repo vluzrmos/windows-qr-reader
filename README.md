@@ -34,7 +34,7 @@ Escrito em Rust puro com APIs nativas Win32 + DWM (~1 MB de executável, ~9 MB d
   - **Salvar como...:** pré-definido em `.txt`, com suporte livre a qualquer outra extensão (`.json`, `.csv`, `.md`, etc.).
 - **Atualizações pelo GitHub Releases (opcional):**
   - Desativada por padrão (mantém o app **100% offline** até você optar por verificar).
-  - Pelo menu do botão direito você pode usar **Verificar atualizações** (manual) ou marcar **Verificar atualizações automaticamente** (verifica a cada 5 minutos em segundo plano usando `ETag`).
+  - Pelo menu do botão direito você pode usar **Verificar atualizações** (manual) ou marcar **Verificar atualizações automaticamente** (verifica a cada 12 horas em segundo plano usando checagem leve por redirect `HEAD` e `ETag` persistido).
   - Quando há nova versão, o ícone da bandeja exibe uma **bolinha laranja** no canto superior direito e só baixa/instala após sua confirmação no diálogo (com validação `SHA-256` contra `SHA256SUMS.txt`, tanto no modo portátil quanto no instalador).
 - **Privacidade total:** nenhuma captura de tela, imagem ou conteúdo de QR Code sai da sua máquina.
 

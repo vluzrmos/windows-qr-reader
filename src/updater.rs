@@ -1,26 +1,33 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError};
 use windows_sys::Win32::Networking::WinHttp::{
-    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE,
-    WINHTTP_QUERY_ETAG, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders,
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts,
+    URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_OPTION_REDIRECT_POLICY,
+    WINHTTP_OPTION_REDIRECT_POLICY_NEVER, WINHTTP_QUERY_CUSTOM, WINHTTP_QUERY_ETAG,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
-    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_QWORD,
+    REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 
 use crate::win_util::to_wide;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-const GITHUB_LATEST_RELEASE_URL: &str =
+const GITHUB_REPO_URL: &str = "https://github.com/vluzrmos/windows-qr-reader";
+const GITHUB_WEB_LATEST_RELEASE_URL: &str =
+    "https://github.com/vluzrmos/windows-qr-reader/releases/latest";
+const GITHUB_API_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/vluzrmos/windows-qr-reader/releases/latest";
 
 const PORTABLE_ASSET_NAME: &str = "windows-qr-reader-portable-x64.exe";
@@ -29,6 +36,15 @@ const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 
 const REG_SUBKEY: &str = "Software\\WindowsQrReader";
 const REG_VALUE_AUTO_UPDATE: &str = "AutoUpdateCheck";
+const REG_VALUE_LAST_UPDATE_CHECK: &str = "LastUpdateCheck";
+const REG_VALUE_LAST_UPDATE_ETAG: &str = "LastUpdateEtag";
+const REG_VALUE_UPDATE_BACKOFF_UNTIL: &str = "UpdateBackoffUntil";
+
+pub const AUTO_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
+const MIN_BACKOFF_SECS: u64 = 60;
+const DEFAULT_BACKOFF_SECS: u64 = 3600;
+const MAX_BACKOFF_SECS: u64 = 86_400;
+
 const INTERNET_SCHEME_HTTPS: i32 = 2;
 
 #[derive(Debug, Clone)]
@@ -44,9 +60,9 @@ pub struct UpdateInfo {
 
 #[derive(Debug)]
 pub enum CheckOutcome {
-    UpdateAvailable { info: UpdateInfo, etag: Option<String> },
-    UpToDate { etag: Option<String> },
-    NotModified,
+    UpdateAvailable(UpdateInfo),
+    UpToDate,
+    Skipped,
     Error(String),
 }
 
@@ -70,6 +86,275 @@ struct HttpResponse {
     status: u32,
     body: Vec<u8>,
     etag: Option<String>,
+    location: Option<String>,
+    retry_after: Option<String>,
+    rate_limit_reset: Option<String>,
+}
+
+fn read_reg_u64(value_name: &str) -> u64 {
+    unsafe {
+        let subkey = to_wide(REG_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return 0;
+        }
+
+        let val_name = to_wide(value_name);
+        let mut val_type: u32 = 0;
+        let mut buf = [0u8; 8];
+        let mut data_len: u32 = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr(),
+            &mut data_len,
+        );
+        RegCloseKey(hkey);
+
+        if rc != 0 {
+            return 0;
+        }
+        if val_type == REG_QWORD && data_len == 8 {
+            u64::from_le_bytes(buf)
+        } else if val_type == REG_DWORD && data_len == 4 {
+            u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64
+        } else {
+            0
+        }
+    }
+}
+
+fn write_reg_u64(value_name: &str, value: u64) {
+    unsafe {
+        let subkey = to_wide(REG_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        );
+        if rc != 0 {
+            return;
+        }
+
+        let val_name = to_wide(value_name);
+        let bytes = value.to_le_bytes();
+        RegSetValueExW(
+            hkey,
+            val_name.as_ptr(),
+            0,
+            REG_QWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        );
+        RegCloseKey(hkey);
+    }
+}
+
+fn read_reg_string(value_name: &str) -> Option<String> {
+    unsafe {
+        let subkey = to_wide(REG_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+
+        let val_name = to_wide(value_name);
+        let mut val_type: u32 = 0;
+        let mut byte_len: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            null_mut(),
+            &mut byte_len,
+        );
+        if rc != 0 || val_type != REG_SZ || byte_len < 2 {
+            RegCloseKey(hkey);
+            return None;
+        }
+
+        let mut buf = vec![0u16; (byte_len as usize).div_ceil(2)];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            &mut val_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(hkey);
+
+        if rc2 != 0 || val_type != REG_SZ {
+            return None;
+        }
+
+        let u16_len = (byte_len as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..u16_len]);
+        let trimmed = s.trim_matches('\0').trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+fn write_reg_string(value_name: &str, value: &str) {
+    unsafe {
+        let subkey = to_wide(REG_SUBKEY);
+        let mut hkey: HKEY = null_mut();
+        let rc = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            null(),
+            &mut hkey,
+            null_mut(),
+        );
+        if rc != 0 {
+            return;
+        }
+
+        let val_name = to_wide(value_name);
+        let wide = to_wide(value);
+        RegSetValueExW(
+            hkey,
+            val_name.as_ptr(),
+            0,
+            REG_SZ,
+            wide.as_ptr() as *const u8,
+            (wide.len() * std::mem::size_of::<u16>()) as u32,
+        );
+        RegCloseKey(hkey);
+    }
+}
+
+pub fn get_last_update_check() -> u64 {
+    read_reg_u64(REG_VALUE_LAST_UPDATE_CHECK)
+}
+
+pub fn set_last_update_check(ts: u64) {
+    write_reg_u64(REG_VALUE_LAST_UPDATE_CHECK, ts);
+}
+
+pub fn get_last_update_etag() -> Option<String> {
+    read_reg_string(REG_VALUE_LAST_UPDATE_ETAG)
+}
+
+pub fn set_last_update_etag(etag: &str) {
+    write_reg_string(REG_VALUE_LAST_UPDATE_ETAG, etag);
+}
+
+pub fn get_update_backoff_until() -> u64 {
+    read_reg_u64(REG_VALUE_UPDATE_BACKOFF_UNTIL)
+}
+
+pub fn set_update_backoff_until(ts: u64) {
+    write_reg_u64(REG_VALUE_UPDATE_BACKOFF_UNTIL, ts);
+}
+
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn initial_check_delay_ms(pid: u32) -> u32 {
+    (45 + (pid % 60)) * 1000
+}
+
+pub fn extract_tag_from_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let without_fragment = trimmed.split('#').next().unwrap_or("");
+    let without_query = without_fragment.split('?').next().unwrap_or("");
+    let (_, after) = without_query.split_once("/releases/tag/")?;
+    let tag = after.trim_end_matches('/');
+    if tag.is_empty() || tag.contains('/') {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+pub fn build_download_url(tag: &str, asset_name: &str) -> String {
+    format!("{GITHUB_REPO_URL}/releases/download/{}/{asset_name}", tag.trim())
+}
+
+pub fn build_fallback_update_info(tag: &str) -> UpdateInfo {
+    let tag_clean = tag.trim();
+    let version = tag_clean.trim_start_matches(['v', 'V']).to_string();
+    UpdateInfo {
+        version,
+        tag_name: tag_clean.to_string(),
+        html_url: format!("{GITHUB_REPO_URL}/releases/tag/{tag_clean}"),
+        release_notes: String::new(),
+        portable_url: Some(build_download_url(tag_clean, PORTABLE_ASSET_NAME)),
+        installer_url: Some(build_download_url(tag_clean, INSTALLER_ASSET_NAME)),
+        checksums_url: Some(build_download_url(tag_clean, CHECKSUMS_ASSET_NAME)),
+    }
+}
+
+pub fn should_run_update_check(
+    now: u64,
+    last_check: u64,
+    backoff_until: u64,
+    manual: bool,
+) -> bool {
+    if manual {
+        return true;
+    }
+    if now < backoff_until {
+        return false;
+    }
+    if last_check == 0 {
+        return true;
+    }
+    now.saturating_sub(last_check) >= AUTO_CHECK_INTERVAL_SECS
+}
+
+pub fn should_query_github_api(now: u64, backoff_until: u64) -> bool {
+    now >= backoff_until
+}
+
+pub fn should_run_auto_check_now() -> bool {
+    should_run_update_check(
+        unix_now_secs(),
+        get_last_update_check(),
+        get_update_backoff_until(),
+        false,
+    )
+}
+
+pub fn compute_backoff_until(
+    now: u64,
+    retry_after: Option<&str>,
+    rate_limit_reset: Option<&str>,
+) -> u64 {
+    if let Some(secs) = retry_after.and_then(|s| s.trim().parse::<u64>().ok()) {
+        return now.saturating_add(secs.clamp(MIN_BACKOFF_SECS, MAX_BACKOFF_SECS));
+    }
+    if let Some(reset_ts) = rate_limit_reset.and_then(|s| s.trim().parse::<u64>().ok()) {
+        if reset_ts > now {
+            return reset_ts
+                .saturating_add(5)
+                .min(now.saturating_add(MAX_BACKOFF_SECS));
+        }
+    }
+    now.saturating_add(DEFAULT_BACKOFF_SECS)
 }
 
 /// Reads the persisted auto-update preference from HKCU\Software\WindowsQrReader.
@@ -200,39 +485,115 @@ fn parse_release_json(json_bytes: &[u8]) -> Result<UpdateInfo, String> {
     })
 }
 
-pub fn check_for_update(cached_etag: Option<&str>) -> CheckOutcome {
-    let resp = match winhttp_get(GITHUB_LATEST_RELEASE_URL, cached_etag, true) {
+pub fn check_for_update(manual: bool) -> CheckOutcome {
+    let now = unix_now_secs();
+    let last_check = get_last_update_check();
+    let backoff_until = get_update_backoff_until();
+
+    if !should_run_update_check(now, last_check, backoff_until, manual) {
+        return CheckOutcome::Skipped;
+    }
+
+    // Stage 1: Lightweight HEAD request without following redirects (0 API quota)
+    let head_resp = match winhttp_request(
+        "HEAD",
+        GITHUB_WEB_LATEST_RELEASE_URL,
+        None,
+        false,
+        false,
+        false,
+    ) {
         Ok(r) => r,
         Err(e) => return CheckOutcome::Error(e),
     };
 
-    if resp.status == 304 {
-        return CheckOutcome::NotModified;
-    }
-    if resp.status == 404 {
-        // Repository has no published releases yet
-        return CheckOutcome::UpToDate { etag: resp.etag };
-    }
-    if resp.status != 200 {
+    if head_resp.status == 403 || head_resp.status == 429 {
+        let backoff = compute_backoff_until(
+            now,
+            head_resp.retry_after.as_deref(),
+            head_resp.rate_limit_reset.as_deref(),
+        );
+        set_update_backoff_until(backoff);
         return CheckOutcome::Error(format!(
             "GitHub retornou HTTP {} ao verificar atualizações.",
-            resp.status
+            head_resp.status
         ));
     }
 
-    match parse_release_json(&resp.body) {
-        Ok(info) => {
-            if is_newer_version(&info.tag_name, CURRENT_VERSION) {
-                CheckOutcome::UpdateAvailable {
-                    info,
-                    etag: resp.etag,
+    if head_resp.status == 200 || head_resp.status == 404 {
+        set_last_update_check(now);
+        return CheckOutcome::UpToDate;
+    }
+
+    if matches!(head_resp.status, 301 | 302 | 303 | 307 | 308) {
+        let Some(remote_tag) = head_resp
+            .location
+            .as_deref()
+            .and_then(extract_tag_from_location)
+        else {
+            set_last_update_check(now);
+            return CheckOutcome::UpToDate;
+        };
+
+        set_last_update_check(now);
+
+        if !is_newer_version(&remote_tag, CURRENT_VERSION) {
+            return CheckOutcome::UpToDate;
+        }
+
+        let fallback = build_fallback_update_info(&remote_tag);
+
+        if !should_query_github_api(now, backoff_until) {
+            return CheckOutcome::UpdateAvailable(fallback);
+        }
+
+        // Stage 2: Optional API enrichment using persisted ETag (never fails the update)
+        let persisted_etag = get_last_update_etag();
+        let api_resp = match winhttp_request(
+            "GET",
+            GITHUB_API_LATEST_RELEASE_URL,
+            persisted_etag.as_deref(),
+            true,
+            true,
+            true,
+        ) {
+            Ok(r) => r,
+            Err(_) => return CheckOutcome::UpdateAvailable(fallback),
+        };
+
+        if api_resp.status == 403 || api_resp.status == 429 {
+            let backoff = compute_backoff_until(
+                now,
+                api_resp.retry_after.as_deref(),
+                api_resp.rate_limit_reset.as_deref(),
+            );
+            set_update_backoff_until(backoff);
+            return CheckOutcome::UpdateAvailable(fallback);
+        }
+
+        if api_resp.status == 200 {
+            if let Some(ref etag) = api_resp.etag {
+                set_last_update_etag(etag);
+            }
+            if let Ok(mut enriched) = parse_release_json(&api_resp.body) {
+                if is_newer_version(&enriched.tag_name, CURRENT_VERSION) {
+                    if enriched.tag_name.eq_ignore_ascii_case(&remote_tag) {
+                        enriched.portable_url = enriched.portable_url.or(fallback.portable_url);
+                        enriched.installer_url = enriched.installer_url.or(fallback.installer_url);
+                        enriched.checksums_url = enriched.checksums_url.or(fallback.checksums_url);
+                    }
+                    return CheckOutcome::UpdateAvailable(enriched);
                 }
-            } else {
-                CheckOutcome::UpToDate { etag: resp.etag }
             }
         }
-        Err(e) => CheckOutcome::Error(e),
+
+        return CheckOutcome::UpdateAvailable(fallback);
     }
+
+    CheckOutcome::Error(format!(
+        "GitHub retornou HTTP {} ao verificar atualizações.",
+        head_resp.status
+    ))
 }
 
 pub fn find_checksum_for_file(sums_text: &str, filename: &str) -> Option<String> {
@@ -361,10 +722,66 @@ fn append_ext(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+unsafe fn query_header_string(
+    h_request: *mut core::ffi::c_void,
+    info_level: u32,
+    custom_name: Option<&str>,
+) -> Option<String> {
+    unsafe {
+        let custom_wide = custom_name.map(to_wide);
+        let name_ptr = custom_wide.as_ref().map_or(null(), |v| v.as_ptr());
+
+        let mut buf = vec![0u16; 1024];
+        let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let mut ok = WinHttpQueryHeaders(
+            h_request,
+            info_level,
+            name_ptr,
+            buf.as_mut_ptr() as *mut _,
+            &mut bytes,
+            null_mut(),
+        );
+        if ok == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER && bytes > 0 {
+            buf.resize((bytes as usize / 2) + 2, 0);
+            bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+            ok = WinHttpQueryHeaders(
+                h_request,
+                info_level,
+                name_ptr,
+                buf.as_mut_ptr() as *mut _,
+                &mut bytes,
+                null_mut(),
+            );
+        }
+        if ok == 0 {
+            return None;
+        }
+        let chars = ((bytes as usize) / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..chars]);
+        let trimmed = s.trim_matches('\0').trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
 fn winhttp_get(
     url: &str,
     if_none_match: Option<&str>,
     github_api_headers: bool,
+) -> Result<HttpResponse, String> {
+    winhttp_request("GET", url, if_none_match, github_api_headers, true, true)
+}
+
+fn winhttp_request(
+    method_str: &str,
+    url: &str,
+    if_none_match: Option<&str>,
+    github_api_headers: bool,
+    follow_redirects: bool,
+    read_body: bool,
 ) -> Result<HttpResponse, String> {
     unsafe {
         let url_w = to_wide(url);
@@ -414,7 +831,7 @@ fn winhttp_get(
             return Err("Falha ao conectar ao servidor de atualizações.".into());
         }
 
-        let method = to_wide("GET");
+        let method = to_wide(method_str);
         let path_w = to_wide(&full_path);
         let flags = if comps.nScheme == INTERNET_SCHEME_HTTPS {
             WINHTTP_FLAG_SECURE
@@ -434,6 +851,16 @@ fn winhttp_get(
             WinHttpCloseHandle(h_connect);
             WinHttpCloseHandle(h_session);
             return Err("Falha ao criar requisição HTTP.".into());
+        }
+
+        if !follow_redirects {
+            let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            WinHttpSetOption(
+                h_request as *const _,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                &policy as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
         }
 
         if github_api_headers {
@@ -476,31 +903,14 @@ fn winhttp_get(
             null_mut(),
         );
 
-        let mut etag_buf = vec![0u16; 256];
-        let mut etag_bytes = (etag_buf.len() * 2) as u32;
-        let etag = if WinHttpQueryHeaders(
-            h_request,
-            WINHTTP_QUERY_ETAG,
-            null(),
-            etag_buf.as_mut_ptr() as *mut _,
-            &mut etag_bytes,
-            null_mut(),
-        ) != 0
-        {
-            let chars = (etag_bytes as usize) / 2;
-            let s = String::from_utf16_lossy(&etag_buf[..chars]);
-            let trimmed = s.trim_matches('\0').trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        } else {
-            None
-        };
+        let etag = query_header_string(h_request, WINHTTP_QUERY_ETAG, None);
+        let location = query_header_string(h_request, WINHTTP_QUERY_LOCATION, None);
+        let retry_after = query_header_string(h_request, WINHTTP_QUERY_RETRY_AFTER, None);
+        let rate_limit_reset =
+            query_header_string(h_request, WINHTTP_QUERY_CUSTOM, Some("X-RateLimit-Reset"));
 
         let mut body = Vec::new();
-        if status == 200 {
+        if read_body && status == 200 {
             const MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
             loop {
                 let mut avail: u32 = 0;
@@ -533,7 +943,14 @@ fn winhttp_get(
         WinHttpCloseHandle(h_connect);
         WinHttpCloseHandle(h_session);
 
-        Ok(HttpResponse { status, body, etag })
+        Ok(HttpResponse {
+            status,
+            body,
+            etag,
+            location,
+            retry_after,
+            rate_limit_reset,
+        })
     }
 }
 
@@ -597,6 +1014,166 @@ mod tests {
         assert_eq!(
             find_checksum_for_file(&sums, PORTABLE_ASSET_NAME).as_deref(),
             Some(actual.as_str())
+        );
+    }
+
+    #[test]
+    fn extracts_tag_from_redirect_location() {
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0/"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0?utm_source=test"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0#assets"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0/?a=1#frag"
+            )
+            .as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            extract_tag_from_location("/vluzrmos/windows-qr-reader/releases/tag/v1.0.0")
+                .as_deref(),
+            Some("v1.0.0")
+        );
+        assert_eq!(
+            extract_tag_from_location("https://github.com/vluzrmos/windows-qr-reader/releases"),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/?x=1"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_tag_from_location(
+                "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0/extra"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_deterministic_fallback_update_info() {
+        let info = build_fallback_update_info("v0.2.0");
+        assert_eq!(info.version, "0.2.0");
+        assert_eq!(info.tag_name, "v0.2.0");
+        assert_eq!(
+            info.html_url,
+            "https://github.com/vluzrmos/windows-qr-reader/releases/tag/v0.2.0"
+        );
+        assert!(info.release_notes.is_empty());
+        assert_eq!(
+            info.portable_url.as_deref(),
+            Some("https://github.com/vluzrmos/windows-qr-reader/releases/download/v0.2.0/windows-qr-reader-portable-x64.exe")
+        );
+        assert_eq!(
+            info.installer_url.as_deref(),
+            Some("https://github.com/vluzrmos/windows-qr-reader/releases/download/v0.2.0/windows-qr-reader-setup-x64.exe")
+        );
+        assert_eq!(
+            info.checksums_url.as_deref(),
+            Some("https://github.com/vluzrmos/windows-qr-reader/releases/download/v0.2.0/SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn enforces_scheduling_window_backoff_and_manual_override() {
+        let now = 1_700_000_000_u64;
+        // First run (never checked)
+        assert!(should_run_update_check(now, 0, 0, false));
+        // Within 12h window
+        assert!(!should_run_update_check(now, now - 43_199, 0, false));
+        // Exactly at 12h boundary
+        assert!(should_run_update_check(now, now - 43_200, 0, false));
+        // Past 12h window
+        assert!(should_run_update_check(now, now - 50_000, 0, false));
+        // Active backoff blocks auto checks even if >12h elapsed
+        assert!(!should_run_update_check(now, now - 50_000, now + 100, false));
+        // Expired backoff allows auto check
+        assert!(should_run_update_check(now, now - 50_000, now, false));
+        // Manual check overrides 12h window and backoff gate
+        assert!(should_run_update_check(now, now - 10, now + 3600, true));
+
+        // API query gate
+        assert!(!should_query_github_api(now, now + 1));
+        assert!(should_query_github_api(now, now));
+        assert!(should_query_github_api(now, 0));
+
+        // Startup jitter: 45s + (pid % 60)s -> [45_000, 104_000] ms
+        assert_eq!(initial_check_delay_ms(0), 45_000);
+        assert_eq!(initial_check_delay_ms(59), 104_000);
+        assert_eq!(initial_check_delay_ms(60), 45_000);
+        assert_eq!(initial_check_delay_ms(125), 50_000);
+    }
+
+    #[test]
+    fn computes_backoff_from_rate_limit_headers() {
+        let now = 1_700_000_000_u64;
+        // Retry-After normal, clamped low, clamped high, and takes precedence over X-RateLimit-Reset
+        assert_eq!(
+            compute_backoff_until(now, Some("120"), Some("1700001000")),
+            now + 120
+        );
+        assert_eq!(compute_backoff_until(now, Some("10"), None), now + 60);
+        assert_eq!(
+            compute_backoff_until(now, Some("200000"), None),
+            now + 86_400
+        );
+
+        // X-RateLimit-Reset future, far future, and past/equal
+        assert_eq!(
+            compute_backoff_until(now, None, Some(&(now + 600).to_string())),
+            now + 605
+        );
+        assert_eq!(
+            compute_backoff_until(now, None, Some(&(now + 100_000).to_string())),
+            now + 86_400
+        );
+        assert_eq!(
+            compute_backoff_until(now, None, Some(&now.to_string())),
+            now + 3600
+        );
+        assert_eq!(
+            compute_backoff_until(now, None, Some(&(now - 10).to_string())),
+            now + 3600
+        );
+
+        // Missing or invalid headers -> fallback 1h
+        assert_eq!(compute_backoff_until(now, None, None), now + 3600);
+        assert_eq!(
+            compute_backoff_until(now, Some("invalid"), Some("not-a-ts")),
+            now + 3600
         );
     }
 }

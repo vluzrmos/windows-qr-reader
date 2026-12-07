@@ -36,8 +36,7 @@ const TRAY_UID: u32 = 1;
 
 const TIMER_UPDATE_CHECK: usize = 1;
 const TIMER_INITIAL_CHECK: usize = 2;
-const UPDATE_INTERVAL_MS: u32 = 5 * 60 * 1000; // 5 minutes
-const INITIAL_CHECK_DELAY_MS: u32 = 15 * 1000; // 15 seconds
+const UPDATE_POLL_TICK_MS: u32 = 60 * 60 * 1000; // 1 hour wakeup to evaluate 12h window
 
 const IDM_CAPTURE: usize = 1001;
 const IDM_OPEN_FILE: usize = 1002;
@@ -52,7 +51,6 @@ static AUTO_UPDATE_ENABLED: AtomicBool = AtomicBool::new(false);
 static UPDATE_CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 static UPDATE_AVAILABLE: Mutex<Option<UpdateInfo>> = Mutex::new(None);
-static CACHED_ETAG: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_CHECK_OUTCOME: Mutex<Option<CheckOutcome>> = Mutex::new(None);
 
 static mut TASKBAR_CREATED_MSG: u32 = 0;
@@ -144,8 +142,13 @@ pub fn run_tray_app() {
         let auto_enabled = updater::is_auto_update_enabled();
         AUTO_UPDATE_ENABLED.store(auto_enabled, Ordering::SeqCst);
         if auto_enabled {
-            SetTimer(hwnd, TIMER_UPDATE_CHECK, UPDATE_INTERVAL_MS, None);
-            SetTimer(hwnd, TIMER_INITIAL_CHECK, INITIAL_CHECK_DELAY_MS, None);
+            SetTimer(hwnd, TIMER_UPDATE_CHECK, UPDATE_POLL_TICK_MS, None);
+            SetTimer(
+                hwnd,
+                TIMER_INITIAL_CHECK,
+                updater::initial_check_delay_ms(std::process::id()),
+                None,
+            );
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -331,6 +334,10 @@ unsafe fn show_context_menu(hwnd: HWND) {
 }
 
 fn spawn_background_update_check(hwnd: HWND) {
+    if !updater::should_run_auto_check_now() {
+        return;
+    }
+
     if UPDATE_CHECK_IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -339,10 +346,9 @@ fn spawn_background_update_check(hwnd: HWND) {
     }
 
     let hwnd_raw = hwnd as isize;
-    let etag = CACHED_ETAG.lock().ok().and_then(|g| g.clone());
 
     std::thread::spawn(move || {
-        let outcome = updater::check_for_update(etag.as_deref());
+        let outcome = updater::check_for_update(false);
         if let Ok(mut pending) = PENDING_CHECK_OUTCOME.lock() {
             *pending = Some(outcome);
         }
@@ -363,13 +369,7 @@ fn handle_background_update_result(hwnd: HWND) {
     };
 
     match outcome {
-        CheckOutcome::UpdateAvailable { info, etag } => {
-            if let Some(et) = etag {
-                if let Ok(mut guard) = CACHED_ETAG.lock() {
-                    *guard = Some(et);
-                }
-            }
-
+        CheckOutcome::UpdateAvailable(info) => {
             let is_new = UPDATE_AVAILABLE
                 .lock()
                 .ok()
@@ -395,14 +395,7 @@ fn handle_background_update_result(hwnd: HWND) {
                 );
             }
         }
-        CheckOutcome::UpToDate { etag } => {
-            if let Some(et) = etag {
-                if let Ok(mut guard) = CACHED_ETAG.lock() {
-                    *guard = Some(et);
-                }
-            }
-        }
-        CheckOutcome::NotModified | CheckOutcome::Error(_) => {}
+        CheckOutcome::UpToDate | CheckOutcome::Skipped | CheckOutcome::Error(_) => {}
     }
 }
 
@@ -449,7 +442,7 @@ fn handle_about_dialog() {
         "Portátil"
     };
     let auto_status = if AUTO_UPDATE_ENABLED.load(Ordering::SeqCst) {
-        "Ativada (a cada 5 min)"
+        "Ativada (a cada 12h)"
     } else {
         "Desativada (100% offline)"
     };
@@ -483,11 +476,11 @@ fn handle_toggle_auto_update(hwnd: HWND) {
 
     unsafe {
         if next {
-            SetTimer(hwnd, TIMER_UPDATE_CHECK, UPDATE_INTERVAL_MS, None);
+            SetTimer(hwnd, TIMER_UPDATE_CHECK, UPDATE_POLL_TICK_MS, None);
             show_balloon(
                 hwnd,
                 "Atualizações automáticas ativadas",
-                "O app verificará novas versões no GitHub a cada 5 minutos.",
+                "O app verificará novas versões no GitHub a cada 12 horas.",
             );
             spawn_background_update_check(hwnd);
         } else {
