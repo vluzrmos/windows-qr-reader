@@ -49,6 +49,38 @@ A cada release publicada (tag `v*`), o GitHub Actions gera automaticamente:
 
 ---
 
+## ⚠️ Problemas Conhecidos
+
+### Erro ao salvar em Documentos / Imagens / Área de Trabalho (Acesso Controlado a Pastas)
+
+Se o **Acesso Controlado a Pastas** (proteção contra ransomware do Windows Defender) estiver ativo, o Windows bloqueia o Windows QR Reader de gravar nas pastas protegidas, inclusive quando estão no OneDrive. Nesse caso aparece um erro enganoso, como *"Arquivo não encontrado"* ou *"O sistema não pode encontrar o arquivo especificado"*.
+
+Para confirmar, veja o Visualizador de Eventos em `Microsoft-Windows-Windows Defender/Operational`, Event ID `1123`.
+
+Para resolver, escolha uma das opções:
+
+1. **Pela interface:** Segurança do Windows → Proteção contra vírus e ameaças → Gerenciar proteção contra ransomware → **Permitir um app por meio de Acesso a pastas controladas** → **Adicionar um aplicativo permitido** → *Aplicativos bloqueados recentemente*.
+2. **Pelo PowerShell (como Administrador):**
+
+   ```powershell
+   Add-MpPreference -ControlledFolderAccessAllowedApplications "$env:LOCALAPPDATA\Programs\WindowsQrReader\qr-reader.exe"
+   ```
+
+   Para desfazer:
+
+   ```powershell
+   Remove-MpPreference -ControlledFolderAccessAllowedApplications "$env:LOCALAPPDATA\Programs\WindowsQrReader\qr-reader.exe"
+   ```
+
+   > O caminho acima é o local padrão do instalador (instalação por usuário). Se você abrir o PowerShell como Administrador com **outra conta**, `$env:LOCALAPPDATA` apontará para o perfil dessa conta; nesse caso, escreva o caminho completo, por exemplo `"C:\Users\<seu-usuário>\AppData\Local\Programs\WindowsQrReader\qr-reader.exe"`.
+
+3. **Ou** salve em uma pasta não protegida (por exemplo, `Downloads` ou outra unidade).
+
+> [!NOTE]
+> A permissão vale apenas para o **caminho exato** do executável. O executável portátil (`windows-qr-reader-portable-x64.exe`, na pasta onde você o guardou), o build de desenvolvimento (`target\release\qr-reader.exe`) e instalações em outra pasta precisam ser liberados separadamente, cada um com o seu caminho completo.
+
+---
+
 ## Como compilar
 
 Requisitos: [Rust](https://rustup.rs/) (toolchain `x86_64-pc-windows-msvc`).
